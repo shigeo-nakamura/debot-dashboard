@@ -4,7 +4,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const source = `${fs.readFileSync(`${__dirname}/../web/app.js`, "utf8")}
-globalThis.__test = { isStale, renderRiskHistory, isAccumulatorStatus, isTargetUnhealthy, accumulatorViewModel, isHanBridgeStatus, hanBridgeViewModel, isHanBridgeHalted, bullHolderViewModel, renderBullHolderStatus, holderMoney, updateFleetSummary, snapshotToPoint, renderHolderSummary, holderLastTradeText, holderSigned, isBookStatus, isBookHalted, bookViewModel, hanBridgeScheduleViewModel, snapshotEquityValue, formatPnl, formatUsdc, usdCurrency, formatHype, bucketOf, isBlindedBucket, bucketAggregateStats, BUCKET_LABELS, BUCKET_BENCHMARKS, BUCKET_ORDER, updateHistoryCache, baselineEquityAt, keyForTarget, benchmarkEquityValue, pairedSeries, updateBenchmarkCache, benchmarkByKey, historyByKey, formatSignedUsdc, maxDrawdownPct, calmarRatio, renderHolderBenchmark, snapshotToBenchmarkPoint, renderSubsidyPanel, subsidyCostFallback, costPerUnit, subsidyAggregateStats, renderGatePanel, gateHealthText, formatCadence, entryBlockingHalts, blindAlphaCandidate, alphaAggregateStats, gateDeadlineText, renderRiskPanel, renderAccumulatorDCA, renderAccumulatorStatus, isHedgeHolderStatus, isHedgeHolderHalted, isHedgeHolderFeedBlind, hedgeHolderViewModel, renderHedgeHolderStatus, isHolderAgentRed, holderTime, isArcusVolStatus, isArcusVolHalted, isArcusVolDegraded, isArcusVolKeyRed, arcusVolHaltLabel, arcusVolViewModel, renderArcusVolStatus, isArcusVolTarget, arcusPanelModel, arcusPanelHtml, isLLPMonitorStatus, isLLPMonitorDegraded, llpMonitorFeedErrors, llpMonitorViewModel, llpWeeklyHtml, renderLLPMonitorStatus, llpPnlSeries, llpPnlChartSvg, fleetEquityModel, targetEquityParts, fleetEquityTitle, aavePanelModel, aavePanelHtml, aaveHfTone };`;
+globalThis.__test = { isStale, renderRiskHistory, isAccumulatorStatus, isTargetUnhealthy, accumulatorViewModel, isHanBridgeStatus, hanBridgeViewModel, isHanBridgeHalted, bullHolderViewModel, renderBullHolderStatus, holderMoney, updateFleetSummary, snapshotToPoint, renderHolderSummary, holderLastTradeText, holderSigned, isBookStatus, isBookHalted, bookViewModel, hanBridgeScheduleViewModel, snapshotEquityValue, formatPnl, formatUsdc, usdCurrency, formatHype, bucketOf, isBlindedBucket, bucketAggregateStats, BUCKET_LABELS, BUCKET_BENCHMARKS, BUCKET_ORDER, updateHistoryCache, baselineEquityAt, keyForTarget, benchmarkEquityValue, pairedSeries, updateBenchmarkCache, benchmarkByKey, historyByKey, formatSignedUsdc, maxDrawdownPct, calmarRatio, renderHolderBenchmark, snapshotToBenchmarkPoint, renderSubsidyPanel, subsidyCostFallback, costPerUnit, subsidyAggregateStats, renderGatePanel, gateHealthText, formatCadence, entryBlockingHalts, blindAlphaCandidate, alphaAggregateStats, gateDeadlineText, renderRiskPanel, renderAccumulatorDCA, renderAccumulatorStatus, isHedgeHolderStatus, isHedgeHolderHalted, isHedgeHolderFeedBlind, hedgeHolderViewModel, renderHedgeHolderStatus, isHolderAgentRed, holderTime, isArcusVolStatus, isArcusVolHalted, isArcusVolDegraded, isArcusVolKeyRed, arcusVolHaltLabel, arcusVolViewModel, renderArcusVolStatus, isArcusVolTarget, arcusPanelModel, arcusPanelHtml, isLLPMonitorStatus, isLLPMonitorDegraded, llpMonitorFeedErrors, llpMonitorViewModel, llpWeeklyHtml, renderLLPMonitorStatus, llpPnlSeries, llpPnlChartSvg, fleetEquityModel, targetEquityParts, fleetEquityTitle, aavePanelModel, aavePanelHtml, aaveHfTone, aavePlanModel, aavePlanHtml };`;
 const fleetFields = new Map();
 const fleet = { querySelector(selector) {
   if (!fleetFields.has(selector)) fleetFields.set(selector, { textContent: "", closest() { return null; }, classList: { toggle() {}, add() {}, remove() {} } });
@@ -152,7 +152,9 @@ test("bull holder API-wallet expiry: date and days from the producer, tone by pr
   // The outer-card predicate follows the same tone.
   assert.equal(context.__test.isHolderAgentRed({ hl_agent_valid_until: null }, false), true);
   assert.equal(context.__test.isHolderAgentRed({ hl_agent_valid_until: null }, true), false);
-  assert.equal(context.__test.isHolderAgentRed({ hl_agent_valid_until: (now + 100 * day) / 1000 }, false), false);
+  // isHolderAgentRed reads the wall clock, so "far out" is measured from it
+  // (a date fixed in the test turned red once real time caught up).
+  assert.equal(context.__test.isHolderAgentRed({ hl_agent_valid_until: (Date.now() + 100 * day) / 1000 }, false), false);
   assert.equal(context.__test.isHolderAgentRed({ dry_run: false, hl_agent_valid_until: 1.8e18 }), true, "reads dry_run from the object when the caller passes none");
 });
 
@@ -3412,6 +3414,145 @@ test("total equity: an unread Arcus wallet is one missing account, an old readin
   const fm = context.__test.fleetEquityModel([failedRefresh], eqNow);
   assert.equal(fm.total, 5000);
   assert.equal(fm.stale, 1);
+});
+
+test("aave plan: ladder states, cumulative projection, downside line", () => {
+  const now = 1_800_000_000_000;
+  const t = context.__test;
+  const account = (label, qty, debt) => ({
+    label, address: label, at_ms: now - 10_000,
+    collateral_usd: qty * 50000, debt_usd: debt, liq_threshold: 0.85, health_factor: (qty * 50000 * 0.85) / debt,
+    assets: [
+      { symbol: "USDC", price_usd: 1, supplied: 0, borrowed: debt, borrowed_usd: debt, collateral: false, borrow_apr: 0.05 },
+      { symbol: "cbBTC", price_usd: 50000, supplied: qty, supplied_usd: qty * 50000, borrowed: 0, collateral: true },
+    ],
+  });
+  const plan = {
+    asset: "cbBTC", defend_price_usd: 40000, defend_hf: 1.4,
+    steps: [
+      { price_usd: 45000, sell: 0.5, repay_usd: 22500, buy_usd: 0, done: true },
+      { price_usd: 48000, sell: 1, repay_usd: 48000, buy_usd: 0 },
+      { price_usd: 60000, sell: 1, repay_usd: 40000, buy_usd: 25000, note: "stocks from here" },
+      { price_usd: 100000, sell: 2, repay_usd: 100000, buy_usd: 100000 },
+    ],
+    notes: ["Sell pro rata <b>"],
+  };
+  const aave = { chain: "Base", accounts: [account("main", 3, 100000), account("sub", 4, 120000)], plan };
+  const m = t.aavePlanModel(aave, now);
+  assert.equal(m.projectable, true);
+  assert.deepEqual(Array.from(m.steps, (s) => s.state), ["done", "reached", "next", "pending"]);
+  assert.equal(m.reached, 1);
+  // A done step is already in the live numbers: it projects nothing and is
+  // left out of the remaining totals.
+  assert.equal(m.steps[0].after, null);
+  assert.equal(m.totals.sell, 4);
+  assert.equal(m.totals.repayUsd, 188000);
+  assert.equal(m.totals.buyUsd, 125000);
+  // Open steps replay cumulatively on 7 cbBTC / $220k debt.
+  assert.ok(Math.abs(m.steps[1].after.qty - 6) < 1e-6);
+  assert.ok(Math.abs(m.steps[1].after.debt - 172000) < 1e-6);
+  // Each account takes its share by holdings (3/7 and 4/7) and the worst
+  // one is shown: main ends on the higher liquidation price.
+  const mainLiq = (100000 - 48000 * 3 / 7) / ((3 - 3 / 7) * 0.85);
+  const subLiq = (120000 - 48000 * 4 / 7) / ((4 - 4 / 7) * 0.85);
+  assert.ok(mainLiq > subLiq);
+  assert.ok(Math.abs(m.steps[1].after.liqPrice - mainLiq) < 1e-6);
+  assert.ok(m.steps[1].after.liqPrice > 172000 / (6 * 0.85), "not the blended figure");
+  assert.ok(Math.abs(m.steps[1].after.hf - 48000 / mainLiq) < 1e-9);
+  assert.equal(m.multi, true);
+  assert.ok(Math.abs(m.steps[2].after.qty - 5) < 1e-6);
+  assert.ok(Math.abs(m.steps[2].after.debt - 132000) < 1e-6);
+  assert.ok(m.steps[2].after.hf < (5 * 60000 * 0.85) / 132000);
+  assert.ok(Math.abs(m.steps[3].after.qty - 3) < 1e-6);
+  assert.ok(Math.abs(m.steps[3].after.debt - 32000) < 1e-6);
+  assert.ok(Math.abs(m.steps[2].distance - 0.2) < 1e-9);
+  // Downside line: outside cash to HF 1.4 at $40k, or the larger sale that
+  // shrinks collateral and debt together — both land exactly on HF 1.4.
+  assert.equal(m.defend.breached, false);
+  const need = (q, d) => ({ repay: d - (q * 40000 * 0.85) / 1.4, sell: (1.4 * d - q * 40000 * 0.85) / (1.4 - 0.85) / 40000 });
+  const repay = m.defend.repayUsd;
+  assert.ok(Math.abs(repay - (need(3, 100000).repay + need(4, 120000).repay)) < 1e-6);
+  const sold = m.defend.sellQty;
+  assert.ok(Math.abs(sold - (need(3, 100000).sell + need(4, 120000).sell)) < 1e-9);
+  const s3 = need(3, 100000).sell;
+  assert.ok(Math.abs(((3 - s3) * 40000 * 0.85) / (100000 - s3 * 40000) - 1.4) < 1e-9);
+  assert.ok(sold * 40000 > repay);
+
+  const html = t.aavePlanHtml(m);
+  assert.match(html, /reached — act/);
+  assert.match(html, /stocks from here/);
+  assert.match(html, /Downside line \$40,000/);
+  assert.match(html, /Sell pro rata &lt;b&gt;/);
+  assert.match(html, /display only/);
+  // The panel carries the plan under the positions table.
+  assert.match(t.aavePanelHtml(t.aavePanelModel(aave, now), now), /aave-plan-table/);
+  assert.doesNotMatch(t.aavePanelHtml(t.aavePanelModel({ ...aave, plan: undefined }, now), now), /aave-plan-table/);
+
+  // Price at or under the line: flagged.
+  const low = { ...aave, accounts: aave.accounts.map((a) => ({ ...a, assets: a.assets.map((x) => (x.symbol === "cbBTC" ? { ...x, price_usd: 39000 } : x)), collateral_usd: (a.collateral_usd / 50000) * 39000 })) };
+  const lm = t.aavePlanModel(low, now);
+  assert.equal(lm.defend.breached, true);
+  assert.match(t.aavePlanHtml(lm), /reached: repay now/);
+
+  // The same low price from a stale reading is a prompt to look, not a
+  // statement that the line is crossed now.
+  const lowStale = { ...low, accounts: low.accounts.map((a) => ({ ...a, at_ms: now - 10 * 60_000 })) };
+  const lsm = t.aavePlanModel(lowStale, now);
+  assert.equal(lsm.defend.breached, false);
+  assert.equal(lsm.defend.breachedLastKnown, true);
+  assert.doesNotMatch(t.aavePlanHtml(lsm), /reached: repay now/);
+  assert.match(t.aavePlanHtml(lsm), /last known price was at or below it/);
+  assert.equal(lm.defend.breachedLastKnown, false);
+
+  // One stale account: the ladder is still listed, but nothing is projected
+  // from a partial position.
+  const stale = { ...aave, accounts: [aave.accounts[0], { ...aave.accounts[1], at_ms: now - 10 * 60_000 }] };
+  const sm = t.aavePlanModel(stale, now);
+  assert.equal(sm.projectable, false);
+  assert.equal(sm.steps[1].after, null);
+  assert.equal(sm.defend.repayUsd, null);
+  assert.match(t.aavePlanHtml(sm), /Projection unavailable/);
+  // ...and a last-known price never asks for action.
+  assert.equal(sm.reached, 0);
+  assert.deepEqual(Array.from(sm.steps, (s) => s.state), ["done", "next", "pending", "pending"]);
+  assert.match(t.aavePlanHtml(sm), /no step is marked reached/);
+  assert.doesNotMatch(html, /no step is marked reached/);
+
+  // Debt beyond what the collateral is worth at the line: the sale that
+  // would restore the target is more than is held, so it is not offered.
+  const deep = { ...aave, accounts: [account("main", 3, 150000), account("sub", 4, 180000)] };
+  const dm = t.aavePlanModel(deep, now);
+  assert.equal(dm.defend.sellQty, null);
+  assert.equal(dm.defend.sellImpossible, true);
+  assert.ok(dm.defend.repayUsd > 0);
+  assert.match(t.aavePlanHtml(dm), /selling cbBTC alone cannot get every account there/);
+  // One account too deep is enough, however healthy the other is.
+  const lopsided = { ...aave, accounts: [account("main", 3, 150000), account("sub", 4, 20000)] };
+  assert.equal(t.aavePlanModel(lopsided, now).defend.sellImpossible, true);
+  // ...and the healthy account does not hide the weak one after a step.
+  const lm2 = t.aavePlanModel(lopsided, now);
+  const weakLiq = (150000 - 48000 * 3 / 7) / ((3 - 3 / 7) * 0.85);
+  assert.ok(Math.abs(lm2.steps[1].after.liqPrice - weakLiq) < 1e-6);
+  assert.ok(lm2.steps[1].after.hf < 1, "the weak account is still under water at the trigger");
+  assert.equal(m.defend.sellImpossible, false);
+
+  // A second collateral breaks the one-liquidation-price assumption.
+  const mixed = { ...aave, accounts: [{ ...aave.accounts[0], collateral_usd: 200000 }, aave.accounts[1]] };
+  assert.equal(t.aavePlanModel(mixed, now).projectable, false);
+
+  // Oracle price above what the Pool values the collateral at: no projection
+  // from a price the Pool does not use, flagged or not.
+  const flagged = { ...aave, accounts: [{ ...aave.accounts[0], price_mismatch: true }, aave.accounts[1]] };
+  assert.equal(t.aavePlanModel(flagged, now).projectable, false);
+  const high = { ...aave, accounts: aave.accounts.map((a) => ({ ...a, assets: a.assets.map((x) => (x.symbol === "cbBTC" ? { ...x, price_usd: 52000 } : x)) })) };
+  assert.equal(t.aavePlanModel(high, now).projectable, false);
+
+  // A ladder that sells more than is held says so instead of a negative size.
+  const over = { ...aave, plan: { asset: "cbBTC", steps: [{ price_usd: 60000, sell: 8, repay_usd: 0, buy_usd: 0 }] } };
+  assert.match(t.aavePlanHtml(t.aavePlanModel(over, now)), /sells more than is held/);
+
+  assert.equal(t.aavePlanModel({ accounts: aave.accounts }, now), null);
+  assert.equal(t.aavePlanModel({ accounts: aave.accounts, plan: { asset: "cbBTC", steps: [] } }, now), null);
 });
 
 test("aave panel: health factor tones, liquidation distance, stale and no-debt accounts", () => {
