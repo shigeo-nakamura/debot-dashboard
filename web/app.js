@@ -5040,7 +5040,9 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
       price: p,
       hf: hfTarget,
       distance: price === null ? null : p / price - 1,
-      breached: price !== null && price <= p,
+      // Like "reached": only a live price says the line is crossed now.
+      breached: live && price !== null && price <= p,
+      breachedLastKnown: !live && price !== null && price <= p,
       repayUsd,
       sellQty,
       sellImpossible,
@@ -5088,9 +5090,9 @@ const aavePlanHtml = (plan) => {
     </tr>`;
   }).join("");
   const d = plan.defend;
-  const defend = !d ? "" : `<div class="aave-plan-defend ${d.breached ? "tone-warn" : ""}">
+  const defend = !d ? "" : `<div class="aave-plan-defend ${d.breached || d.breachedLastKnown ? "tone-warn" : ""}">
       <b>Downside line ${e(aavePrice(d.price))}</b> <span class="arcus-muted">${e(signed(d.distance))}</span>
-      — ${d.breached ? "reached: repay now, " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC${d.sellImpossible ? `; selling ${e(plan.asset)} alone cannot get every account there` : `, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}`}
+      — ${d.breached ? "reached: repay now, " : d.breachedLastKnown ? "last known price was at or below it (reading is stale — check the position): repay " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC${d.sellImpossible ? `; selling ${e(plan.asset)} alone cannot get every account there` : `, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}`}
     </div>`;
   const notes = plan.notes.length === 0 ? "" : `<ul class="aave-plan-notes">${plan.notes.map((n) => `<li>${e(n)}</li>`).join("")}</ul>`;
   return `

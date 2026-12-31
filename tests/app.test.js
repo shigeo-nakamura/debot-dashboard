@@ -3494,6 +3494,16 @@ test("aave plan: ladder states, cumulative projection, downside line", () => {
   assert.equal(lm.defend.breached, true);
   assert.match(t.aavePlanHtml(lm), /reached: repay now/);
 
+  // The same low price from a stale reading is a prompt to look, not a
+  // statement that the line is crossed now.
+  const lowStale = { ...low, accounts: low.accounts.map((a) => ({ ...a, at_ms: now - 10 * 60_000 })) };
+  const lsm = t.aavePlanModel(lowStale, now);
+  assert.equal(lsm.defend.breached, false);
+  assert.equal(lsm.defend.breachedLastKnown, true);
+  assert.doesNotMatch(t.aavePlanHtml(lsm), /reached: repay now/);
+  assert.match(t.aavePlanHtml(lsm), /last known price was at or below it/);
+  assert.equal(lm.defend.breachedLastKnown, false);
+
   // One stale account: the ladder is still listed, but nothing is projected
   // from a partial position.
   const stale = { ...aave, accounts: [aave.accounts[0], { ...aave.accounts[1], at_ms: now - 10 * 60_000 }] };
