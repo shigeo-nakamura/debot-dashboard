@@ -4949,7 +4949,9 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
   const accounts = Array.isArray(aave.accounts) ? aave.accounts : [];
   // Every account must be freshly read: a ladder projected from part of
   // the position would understate the debt.
-  const live = accounts.length > 0 && accounts.every((a) => Number(a.at_ms) > 0 && !a.error && nowMs - Number(a.at_ms) <= AAVE_STALE_MS);
+  // A price mismatch means the oracle price read here is not the one the
+  // Pool values the collateral at, so nothing can be projected from it.
+  const live = accounts.length > 0 && accounts.every((a) => Number(a.at_ms) > 0 && !a.error && !a.price_mismatch && nowMs - Number(a.at_ms) <= AAVE_STALE_MS);
   let price = null;
   let qty = 0;
   let debt = 0;
@@ -4968,7 +4970,7 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
   // The projection assumes the plan asset is (all but) the only collateral:
   // one threshold, one liquidation price.
   const lt = collateralUsd > 0 ? weighted / collateralUsd : 0;
-  const projectable = live && price !== null && qty > 0 && lt > 0 && assetUsd >= collateralUsd * 0.99;
+  const projectable = live && price !== null && qty > 0 && lt > 0 && Math.abs(assetUsd - collateralUsd) <= collateralUsd * 0.01;
   let q = qty;
   let d = debt;
   let nextSeen = false;
@@ -5080,7 +5082,7 @@ const aavePlanHtml = (plan) => {
         <tbody>${rows}</tbody>
       </table>
     </div>
-    ${plan.projectable ? "" : '<div class="arcus-muted">Projection unavailable (stale read, or the plan asset is not the only collateral).</div>'}
+    ${plan.projectable ? "" : '<div class="arcus-muted">Projection unavailable (stale read, price mismatch, or the plan asset is not the only collateral).</div>'}
     ${notes}`;
 };
 

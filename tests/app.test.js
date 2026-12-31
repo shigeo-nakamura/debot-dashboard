@@ -3496,6 +3496,13 @@ test("aave plan: ladder states, cumulative projection, downside line", () => {
   const mixed = { ...aave, accounts: [{ ...aave.accounts[0], collateral_usd: 200000 }, aave.accounts[1]] };
   assert.equal(t.aavePlanModel(mixed, now).projectable, false);
 
+  // Oracle price above what the Pool values the collateral at: no projection
+  // from a price the Pool does not use, flagged or not.
+  const flagged = { ...aave, accounts: [{ ...aave.accounts[0], price_mismatch: true }, aave.accounts[1]] };
+  assert.equal(t.aavePlanModel(flagged, now).projectable, false);
+  const high = { ...aave, accounts: aave.accounts.map((a) => ({ ...a, assets: a.assets.map((x) => (x.symbol === "cbBTC" ? { ...x, price_usd: 52000 } : x)) })) };
+  assert.equal(t.aavePlanModel(high, now).projectable, false);
+
   // A ladder that sells more than is held says so instead of a negative size.
   const over = { ...aave, plan: { asset: "cbBTC", steps: [{ price_usd: 60000, sell: 8, repay_usd: 0, buy_usd: 0 }] } };
   assert.match(t.aavePlanHtml(t.aavePlanModel(over, now)), /sells more than is held/);
