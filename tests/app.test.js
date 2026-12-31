@@ -3491,6 +3491,21 @@ test("aave plan: ladder states, cumulative projection, downside line", () => {
   assert.equal(sm.steps[1].after, null);
   assert.equal(sm.defend.repayUsd, null);
   assert.match(t.aavePlanHtml(sm), /Projection unavailable/);
+  // ...and a last-known price never asks for action.
+  assert.equal(sm.reached, 0);
+  assert.deepEqual(Array.from(sm.steps, (s) => s.state), ["done", "next", "pending", "pending"]);
+  assert.match(t.aavePlanHtml(sm), /no step is marked reached/);
+  assert.doesNotMatch(html, /no step is marked reached/);
+
+  // Debt beyond what the collateral is worth at the line: the sale that
+  // would restore the target is more than is held, so it is not offered.
+  const deep = { ...aave, accounts: [account("main", 3, 150000), account("sub", 4, 180000)] };
+  const dm = t.aavePlanModel(deep, now);
+  assert.equal(dm.defend.sellQty, null);
+  assert.equal(dm.defend.sellImpossible, true);
+  assert.ok(dm.defend.repayUsd > 0);
+  assert.match(t.aavePlanHtml(dm), /selling cbBTC alone cannot get there/);
+  assert.equal(m.defend.sellImpossible, false);
 
   // A second collateral breaks the one-liquidation-price assumption.
   const mixed = { ...aave, accounts: [{ ...aave.accounts[0], collateral_usd: 200000 }, aave.accounts[1]] };

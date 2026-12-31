@@ -4976,7 +4976,9 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
   let nextSeen = false;
   const steps = plan.steps.map((st) => {
     const done = Boolean(st.done);
-    const reached = !done && price !== null && price >= st.price_usd;
+    // "Reached" asks for action, so it needs a live price: after a failed
+    // or stale read the server still serves the last known one.
+    const reached = !done && live && price !== null && price >= st.price_usd;
     const next = !done && !reached && !nextSeen;
     if (next) nextSeen = true;
     let after = null;
@@ -5005,11 +5007,17 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
     const p = plan.defend_price_usd;
     let repayUsd = null;
     let sellQty = null;
+    let sellImpossible = false;
     if (projectable && hfTarget !== null && debt > 0) {
       // Repaying with outside cash: debt' = q·p·LT / HF. Selling the
       // collateral itself to repay shrinks both sides, so it takes more.
       repayUsd = Math.max(0, debt - (qty * p * lt) / hfTarget);
       sellQty = Math.max(0, (hfTarget * debt - qty * p * lt) / (hfTarget - lt)) / p;
+      // Debt too large for the collateral at that price: no sale gets there.
+      if (sellQty >= qty) {
+        sellQty = null;
+        sellImpossible = true;
+      }
     }
     defend = {
       price: p,
@@ -5018,11 +5026,13 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
       breached: price !== null && price <= p,
       repayUsd,
       sellQty,
+      sellImpossible,
     };
   }
   return {
     asset: plan.asset,
     price,
+    live,
     projectable,
     steps,
     reached: steps.filter((x) => x.state === "reached").length,
@@ -5062,7 +5072,7 @@ const aavePlanHtml = (plan) => {
   const d = plan.defend;
   const defend = !d ? "" : `<div class="aave-plan-defend ${d.breached ? "tone-warn" : ""}">
       <b>Downside line ${e(aavePrice(d.price))}</b> <span class="arcus-muted">${e(signed(d.distance))}</span>
-      — ${d.breached ? "reached: repay now, " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}
+      — ${d.breached ? "reached: repay now, " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC${d.sellImpossible ? `; selling ${e(plan.asset)} alone cannot get there` : `, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}`}
     </div>`;
   const notes = plan.notes.length === 0 ? "" : `<ul class="aave-plan-notes">${plan.notes.map((n) => `<li>${e(n)}</li>`).join("")}</ul>`;
   return `
@@ -5082,6 +5092,7 @@ const aavePlanHtml = (plan) => {
         <tbody>${rows}</tbody>
       </table>
     </div>
+    ${plan.live ? "" : '<div class="tone-warn">Reading is stale or failed: distances use the last known price and no step is marked reached.</div>'}
     ${plan.projectable ? "" : '<div class="arcus-muted">Projection unavailable (stale read, price mismatch, or the plan asset is not the only collateral).</div>'}
     ${notes}`;
 };
