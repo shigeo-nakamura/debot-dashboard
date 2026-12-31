@@ -4948,31 +4948,32 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
   if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) return null;
   const accounts = Array.isArray(aave.accounts) ? aave.accounts : [];
   // Every account must be freshly read: a ladder projected from part of
-  // the position would understate the debt.
-  // A price mismatch means the oracle price read here is not the one the
-  // Pool values the collateral at, so nothing can be projected from it.
+  // the position would understate the debt. A price mismatch means the
+  // oracle price read here is not the one the Pool values the collateral
+  // at, so nothing can be projected from it.
   const live = accounts.length > 0 && accounts.every((a) => Number(a.at_ms) > 0 && !a.error && !a.price_mismatch && nowMs - Number(a.at_ms) <= AAVE_STALE_MS);
   let price = null;
-  let qty = 0;
-  let debt = 0;
-  let weighted = 0; // Σ collateral × liquidation threshold, USD
-  accounts.forEach((a) => {
-    debt += a.debt_usd || 0;
-    weighted += (a.collateral_usd || 0) * (a.liq_threshold || 0);
+  // Aave liquidates each address on its own, so the ladder is replayed per
+  // account — each takes its share of a step by how much of the asset it
+  // holds — and the panel shows the worst account after the step.
+  const books = accounts.map((a) => {
+    let qty = 0;
     (Array.isArray(a.assets) ? a.assets : []).forEach((x) => {
       if (x.symbol !== plan.asset) return;
       if (Number.isFinite(x.price_usd) && x.price_usd > 0) price = x.price_usd;
       if (x.collateral) qty += x.supplied || 0;
     });
+    return { qty, debt: a.debt_usd || 0, lt: a.liq_threshold || 0, collateralUsd: a.collateral_usd || 0 };
   });
-  const assetUsd = price === null ? 0 : qty * price;
-  const collateralUsd = accounts.reduce((s, a) => s + (a.collateral_usd || 0), 0);
-  // The projection assumes the plan asset is (all but) the only collateral:
-  // one threshold, one liquidation price.
-  const lt = collateralUsd > 0 ? weighted / collateralUsd : 0;
-  const projectable = live && price !== null && qty > 0 && lt > 0 && Math.abs(assetUsd - collateralUsd) <= collateralUsd * 0.01;
-  let q = qty;
-  let d = debt;
+  const qty = books.reduce((s, x) => s + x.qty, 0);
+  const debt = books.reduce((s, x) => s + x.debt, 0);
+  // The projection assumes the plan asset is (all but) the only collateral
+  // of every account that holds any: one threshold, one liquidation price.
+  const single = (x) => x.lt > 0 && Math.abs(x.qty * price - x.collateralUsd) <= x.collateralUsd * 0.01;
+  const projectable = live && price !== null && qty > 0
+    && books.every((x) => (x.qty > 0 ? single(x) : x.collateralUsd === 0 && x.debt === 0));
+  const shares = books.map((x) => (qty > 0 ? x.qty / qty : 0));
+  const state = books.map((x) => ({ qty: x.qty, debt: x.debt, lt: x.lt }));
   let nextSeen = false;
   const steps = plan.steps.map((st) => {
     const done = Boolean(st.done);
@@ -4983,11 +4984,24 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
     if (next) nextSeen = true;
     let after = null;
     if (!done && projectable) {
-      q -= st.sell;
-      d = Math.max(0, d - st.repay_usd);
-      after = q > 0
-        ? { qty: q, debt: d, liqPrice: d > 0 ? d / (q * lt) : null, hf: d > 0 ? (q * st.price_usd * lt) / d : null }
-        : { qty: q, debt: d, liqPrice: null, hf: null, oversold: true };
+      state.forEach((x, i) => {
+        x.qty -= st.sell * shares[i];
+        x.debt = Math.max(0, x.debt - st.repay_usd * shares[i]);
+      });
+      const held = state.filter((x, i) => shares[i] > 0);
+      const q = held.reduce((s, x) => s + x.qty, 0);
+      const d = held.reduce((s, x) => s + x.debt, 0);
+      if (held.some((x) => x.qty <= 0)) {
+        after = { qty: q, debt: d, liqPrice: null, hf: null, oversold: true };
+      } else {
+        const owing = held.filter((x) => x.debt > 0);
+        after = {
+          qty: q,
+          debt: d,
+          liqPrice: owing.length === 0 ? null : Math.max(...owing.map((x) => x.debt / (x.qty * x.lt))),
+          hf: owing.length === 0 ? null : Math.min(...owing.map((x) => (x.qty * st.price_usd * x.lt) / x.debt)),
+        };
+      }
     }
     return {
       price: st.price_usd,
@@ -5009,15 +5023,18 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
     let sellQty = null;
     let sellImpossible = false;
     if (projectable && hfTarget !== null && debt > 0) {
-      // Repaying with outside cash: debt' = q·p·LT / HF. Selling the
-      // collateral itself to repay shrinks both sides, so it takes more.
-      repayUsd = Math.max(0, debt - (qty * p * lt) / hfTarget);
-      sellQty = Math.max(0, (hfTarget * debt - qty * p * lt) / (hfTarget - lt)) / p;
-      // Debt too large for the collateral at that price: no sale gets there.
-      if (sellQty >= qty) {
-        sellQty = null;
-        sellImpossible = true;
-      }
+      // Per account. Repaying with outside cash: debt' = q·p·LT / HF.
+      // Selling the collateral itself to repay shrinks both sides, so it
+      // takes more — and past a point no sale gets there.
+      repayUsd = 0;
+      sellQty = 0;
+      books.filter((x) => x.qty > 0 && x.debt > 0).forEach((x) => {
+        repayUsd += Math.max(0, x.debt - (x.qty * p * x.lt) / hfTarget);
+        const sell = Math.max(0, (hfTarget * x.debt - x.qty * p * x.lt) / (hfTarget - x.lt)) / p;
+        if (sell >= x.qty) sellImpossible = true;
+        sellQty += sell;
+      });
+      if (sellImpossible) sellQty = null;
     }
     defend = {
       price: p,
@@ -5034,6 +5051,7 @@ const aavePlanModel = (aave, nowMs = Date.now()) => {
     price,
     live,
     projectable,
+    multi: books.filter((x) => x.qty > 0).length > 1,
     steps,
     reached: steps.filter((x) => x.state === "reached").length,
     totals: {
@@ -5072,7 +5090,7 @@ const aavePlanHtml = (plan) => {
   const d = plan.defend;
   const defend = !d ? "" : `<div class="aave-plan-defend ${d.breached ? "tone-warn" : ""}">
       <b>Downside line ${e(aavePrice(d.price))}</b> <span class="arcus-muted">${e(signed(d.distance))}</span>
-      — ${d.breached ? "reached: repay now, " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC${d.sellImpossible ? `; selling ${e(plan.asset)} alone cannot get there` : `, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}`}
+      — ${d.breached ? "reached: repay now, " : "at or below it repay "}${d.hf === null ? "rather than wait for the liquidation" : `back to HF ${d.hf.toFixed(2)}`}${d.repayUsd === null ? "" : `: ≈ ${e(aaveUsd(d.repayUsd))} of outside USDC${d.sellImpossible ? `; selling ${e(plan.asset)} alone cannot get every account there` : `, or sell ≈ ${e(aaveAmount(d.sellQty))} ${e(plan.asset)}`}`}
     </div>`;
   const notes = plan.notes.length === 0 ? "" : `<ul class="aave-plan-notes">${plan.notes.map((n) => `<li>${e(n)}</li>`).join("")}</ul>`;
   return `
@@ -5088,11 +5106,12 @@ const aavePlanHtml = (plan) => {
     ${defend}
     <div class="arcus-panel-scroll">
       <table class="arcus-panel-table aave-panel-table aave-plan-table">
-        <thead><tr><th>${e(plan.asset)} price</th><th>Status</th><th>Sell</th><th>Repay</th><th title="Proceeds moved into other assets">Buy</th><th title="Collateral and debt left once this and every earlier open step is done, from the live position">After: left</th><th title="Liquidation price after the step">After: liq. price</th><th title="Health factor right after the step, at its trigger price">After: HF</th></tr></thead>
+        <thead><tr><th>${e(plan.asset)} price</th><th>Status</th><th>Sell</th><th>Repay</th><th title="Proceeds moved into other assets">Buy</th><th title="Collateral and debt left once this and every earlier open step is done, from the live position">After: left</th><th title="Liquidation price after the step; with several accounts, the highest of them (each sells and repays its share by holdings)">After: liq. price</th><th title="Health factor right after the step, at its trigger price; with several accounts, the lowest of them">After: HF</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
     ${plan.live ? "" : '<div class="tone-warn">Reading is stale or failed: distances use the last known price and no step is marked reached.</div>'}
+    ${plan.projectable && plan.multi ? '<div class="arcus-muted">Each account sells and repays its share by holdings; liquidation price and HF are the worst account\'s.</div>' : ""}
     ${plan.projectable ? "" : '<div class="arcus-muted">Projection unavailable (stale read, price mismatch, or the plan asset is not the only collateral).</div>'}
     ${notes}`;
 };

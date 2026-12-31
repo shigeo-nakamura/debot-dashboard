@@ -3449,22 +3449,33 @@ test("aave plan: ladder states, cumulative projection, downside line", () => {
   assert.equal(m.totals.repayUsd, 188000);
   assert.equal(m.totals.buyUsd, 125000);
   // Open steps replay cumulatively on 7 cbBTC / $220k debt.
-  assert.equal(m.steps[1].after.qty, 6);
-  assert.equal(m.steps[1].after.debt, 172000);
-  assert.ok(Math.abs(m.steps[1].after.liqPrice - 172000 / (6 * 0.85)) < 1e-6);
-  assert.equal(m.steps[2].after.qty, 5);
-  assert.equal(m.steps[2].after.debt, 132000);
-  assert.ok(Math.abs(m.steps[2].after.hf - (5 * 60000 * 0.85) / 132000) < 1e-9);
-  assert.equal(m.steps[3].after.qty, 3);
-  assert.equal(m.steps[3].after.debt, 32000);
+  assert.ok(Math.abs(m.steps[1].after.qty - 6) < 1e-6);
+  assert.ok(Math.abs(m.steps[1].after.debt - 172000) < 1e-6);
+  // Each account takes its share by holdings (3/7 and 4/7) and the worst
+  // one is shown: main ends on the higher liquidation price.
+  const mainLiq = (100000 - 48000 * 3 / 7) / ((3 - 3 / 7) * 0.85);
+  const subLiq = (120000 - 48000 * 4 / 7) / ((4 - 4 / 7) * 0.85);
+  assert.ok(mainLiq > subLiq);
+  assert.ok(Math.abs(m.steps[1].after.liqPrice - mainLiq) < 1e-6);
+  assert.ok(m.steps[1].after.liqPrice > 172000 / (6 * 0.85), "not the blended figure");
+  assert.ok(Math.abs(m.steps[1].after.hf - 48000 / mainLiq) < 1e-9);
+  assert.equal(m.multi, true);
+  assert.ok(Math.abs(m.steps[2].after.qty - 5) < 1e-6);
+  assert.ok(Math.abs(m.steps[2].after.debt - 132000) < 1e-6);
+  assert.ok(m.steps[2].after.hf < (5 * 60000 * 0.85) / 132000);
+  assert.ok(Math.abs(m.steps[3].after.qty - 3) < 1e-6);
+  assert.ok(Math.abs(m.steps[3].after.debt - 32000) < 1e-6);
   assert.ok(Math.abs(m.steps[2].distance - 0.2) < 1e-9);
   // Downside line: outside cash to HF 1.4 at $40k, or the larger sale that
   // shrinks collateral and debt together — both land exactly on HF 1.4.
   assert.equal(m.defend.breached, false);
+  const need = (q, d) => ({ repay: d - (q * 40000 * 0.85) / 1.4, sell: (1.4 * d - q * 40000 * 0.85) / (1.4 - 0.85) / 40000 });
   const repay = m.defend.repayUsd;
-  assert.ok(Math.abs((7 * 40000 * 0.85) / (220000 - repay) - 1.4) < 1e-9);
+  assert.ok(Math.abs(repay - (need(3, 100000).repay + need(4, 120000).repay)) < 1e-6);
   const sold = m.defend.sellQty;
-  assert.ok(Math.abs(((7 - sold) * 40000 * 0.85) / (220000 - sold * 40000) - 1.4) < 1e-9);
+  assert.ok(Math.abs(sold - (need(3, 100000).sell + need(4, 120000).sell)) < 1e-9);
+  const s3 = need(3, 100000).sell;
+  assert.ok(Math.abs(((3 - s3) * 40000 * 0.85) / (100000 - s3 * 40000) - 1.4) < 1e-9);
   assert.ok(sold * 40000 > repay);
 
   const html = t.aavePlanHtml(m);
@@ -3504,7 +3515,15 @@ test("aave plan: ladder states, cumulative projection, downside line", () => {
   assert.equal(dm.defend.sellQty, null);
   assert.equal(dm.defend.sellImpossible, true);
   assert.ok(dm.defend.repayUsd > 0);
-  assert.match(t.aavePlanHtml(dm), /selling cbBTC alone cannot get there/);
+  assert.match(t.aavePlanHtml(dm), /selling cbBTC alone cannot get every account there/);
+  // One account too deep is enough, however healthy the other is.
+  const lopsided = { ...aave, accounts: [account("main", 3, 150000), account("sub", 4, 20000)] };
+  assert.equal(t.aavePlanModel(lopsided, now).defend.sellImpossible, true);
+  // ...and the healthy account does not hide the weak one after a step.
+  const lm2 = t.aavePlanModel(lopsided, now);
+  const weakLiq = (150000 - 48000 * 3 / 7) / ((3 - 3 / 7) * 0.85);
+  assert.ok(Math.abs(lm2.steps[1].after.liqPrice - weakLiq) < 1e-6);
+  assert.ok(lm2.steps[1].after.hf < 1, "the weak account is still under water at the trigger");
   assert.equal(m.defend.sellImpossible, false);
 
   // A second collateral breaks the one-liquidation-price assumption.
