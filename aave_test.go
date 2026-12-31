@@ -236,6 +236,67 @@ func TestAaveConfigValidation(t *testing.T) {
 	}
 }
 
+func TestAavePlanValidation(t *testing.T) {
+	step := func(price, sell, repay, buy float64) AavePlanStep {
+		return AavePlanStep{PriceUSD: price, Sell: sell, RepayUSD: repay, BuyUSD: buy}
+	}
+	withPlan := func(p AavePlan) AaveConfig {
+		return AaveConfig{Accounts: []AaveAccountConfig{{Address: tUser1}}, Plan: &p}
+	}
+	for name, p := range map[string]AavePlan{
+		"no asset":         {Steps: []AavePlanStep{step(60000, 0.6, 30000, 0)}},
+		"no steps":         {Asset: "cbBTC"},
+		"zero price":       {Asset: "cbBTC", Steps: []AavePlanStep{step(0, 0.6, 0, 0)}},
+		"zero sell":        {Asset: "cbBTC", Steps: []AavePlanStep{step(60000, 0, 0, 0)}},
+		"negative repay":   {Asset: "cbBTC", Steps: []AavePlanStep{step(60000, 0.6, -1, 0)}},
+		"NaN buy":          {Asset: "cbBTC", Steps: []AavePlanStep{step(60000, 0.6, 0, math.NaN())}},
+		"overspends":       {Asset: "cbBTC", Steps: []AavePlanStep{step(60000, 0.6, 30000, 10000)}},
+		"duplicate price":  {Asset: "cbBTC", Steps: []AavePlanStep{step(60000, 0.6, 0, 0), step(60000, 0.1, 0, 0)}},
+		"defend hf <= 1":   {Asset: "cbBTC", DefendPriceUSD: 40000, DefendHF: 1, Steps: []AavePlanStep{step(60000, 0.6, 0, 0)}},
+		"step under floor": {Asset: "cbBTC", DefendPriceUSD: 40000, Steps: []AavePlanStep{step(40000, 0.6, 0, 0)}},
+	} {
+		c := withPlan(p)
+		if err := c.normalize(); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+	c := withPlan(AavePlan{
+		Asset: " cbBTC ", DefendPriceUSD: 40000, DefendHF: 1.4,
+		Steps: []AavePlanStep{step(90000, 1, 45000, 45000), step(60000, 0.6, 30000, 0)},
+		Notes: []string{"  pro rata  ", ""},
+	})
+	if err := c.normalize(); err != nil {
+		t.Fatalf("valid plan: %v", err)
+	}
+	if c.Plan.Asset != "cbBTC" || c.Plan.Steps[0].PriceUSD != 60000 || c.Plan.Steps[1].PriceUSD != 90000 {
+		t.Fatalf("plan not trimmed and sorted by price: %+v", c.Plan)
+	}
+	if len(c.Plan.Notes) != 1 || c.Plan.Notes[0] != "pro rata" {
+		t.Fatalf("notes not cleaned: %q", c.Plan.Notes)
+	}
+}
+
+func TestAavePlanIsServedWithTheStatus(t *testing.T) {
+	defer aaveCacheForTest()()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	cfg := testAaveConfig(srv.URL)
+	if st := fetchAaveStatus(context.Background(), srv.Client(), cfg, time.Now()); st.Plan != nil {
+		t.Fatalf("no plan configured, got %+v", st.Plan)
+	}
+	cfg.Plan = &AavePlan{Asset: "cbBTC", Steps: []AavePlanStep{{PriceUSD: 60000, Sell: 0.6, RepayUSD: 30000}}}
+	if err := cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	// The plan is config, not a reading: it is served even when the RPC is down.
+	st := fetchAaveStatus(context.Background(), srv.Client(), cfg, time.Now().Add(time.Hour))
+	if st.Plan == nil || len(st.Plan.Steps) != 1 || st.Plan.Steps[0].Sell != 0.6 {
+		t.Fatalf("plan not served: %+v", st.Plan)
+	}
+}
+
 func TestAaveLiqPriceTwoCollaterals(t *testing.T) {
 	// Two collaterals at the same threshold: moving only one of them.
 	hf := 1.7

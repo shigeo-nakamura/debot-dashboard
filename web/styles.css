@@ -1270,5 +1270,10 @@ body::after {
   min-width: 760px;
 }
 
+.aave-plan-header { margin-top: 18px; }
+.aave-plan-defend { margin: 4px 0 10px; }
+.aave-plan-done td { opacity: 0.55; }
+.aave-plan-notes { margin: 10px 0 0; padding-left: 18px; color: var(--muted); }
+
 .aave-panel .arcus-panel-totals .tone-ok { color: var(--success); }
 .aave-panel .arcus-panel-totals .tone-caution { color: var(--warning); }

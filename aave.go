@@ -45,6 +45,105 @@ type AaveConfig struct {
 	RPCURL   string              `yaml:"rpc_url"`
 	Pool     string              `yaml:"pool"`
 	Accounts []AaveAccountConfig `yaml:"accounts"`
+	// Plan is the owner's optional written-down deleveraging ladder, shown
+	// under the positions so it is not forgotten. Display only: nothing in
+	// the dashboard trades on it.
+	Plan *AavePlan `yaml:"plan"`
+}
+
+// AavePlan is a price ladder on one collateral asset: at each trigger price
+// sell some of it, repay part of the debt with the proceeds and move the
+// rest into something else. The amounts are the owner's own figures and,
+// like the addresses, live only in the host's config.yaml.
+type AavePlan struct {
+	// Asset is the collateral symbol the ladder is written on (e.g. cbBTC).
+	Asset string `yaml:"asset" json:"asset"`
+	// DefendPriceUSD is the downside line: at or below it, repay rather
+	// than wait for the liquidation. 0 = none.
+	DefendPriceUSD float64 `yaml:"defend_price_usd" json:"defend_price_usd,omitempty"`
+	// DefendHF is the health factor to restore at the defend line.
+	DefendHF float64        `yaml:"defend_hf" json:"defend_hf,omitempty"`
+	Steps    []AavePlanStep `yaml:"steps" json:"steps"`
+	Notes    []string       `yaml:"notes" json:"notes,omitempty"`
+}
+
+type AavePlanStep struct {
+	// PriceUSD is the asset price that triggers the step.
+	PriceUSD float64 `yaml:"price_usd" json:"price_usd"`
+	// Sell is in units of the asset.
+	Sell     float64 `yaml:"sell" json:"sell"`
+	RepayUSD float64 `yaml:"repay_usd" json:"repay_usd"`
+	BuyUSD   float64 `yaml:"buy_usd" json:"buy_usd"`
+	// Done is flipped by hand in the config once the step is executed.
+	Done bool   `yaml:"done" json:"done,omitempty"`
+	Note string `yaml:"note" json:"note,omitempty"`
+}
+
+const (
+	aavePlanMaxSteps = 20
+	aavePlanMaxNotes = 10
+	// Rounding room when checking that a step does not spend more than it
+	// sells for at its own trigger price.
+	aavePlanSpendTolerance = 1.001
+)
+
+func aavePlanAmountOK(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func (p *AavePlan) normalize() error {
+	p.Asset = strings.TrimSpace(p.Asset)
+	if p.Asset == "" {
+		return errors.New("aave.plan.asset is empty")
+	}
+	if !aavePlanAmountOK(p.DefendPriceUSD) {
+		return errors.New("aave.plan.defend_price_usd must be a non-negative number")
+	}
+	if !aavePlanAmountOK(p.DefendHF) || (p.DefendHF != 0 && p.DefendHF <= 1) {
+		return errors.New("aave.plan.defend_hf must be above 1 (or omitted)")
+	}
+	if len(p.Steps) == 0 {
+		return errors.New("aave.plan.steps is empty")
+	}
+	if len(p.Steps) > aavePlanMaxSteps {
+		return fmt.Errorf("aave.plan.steps has more than %d entries", aavePlanMaxSteps)
+	}
+	for i := range p.Steps {
+		st := &p.Steps[i]
+		st.Note = strings.TrimSpace(st.Note)
+		if !aavePlanAmountOK(st.PriceUSD) || st.PriceUSD == 0 {
+			return fmt.Errorf("aave.plan.steps[%d].price_usd must be positive", i)
+		}
+		if !aavePlanAmountOK(st.Sell) || st.Sell == 0 {
+			return fmt.Errorf("aave.plan.steps[%d].sell must be positive", i)
+		}
+		if !aavePlanAmountOK(st.RepayUSD) || !aavePlanAmountOK(st.BuyUSD) {
+			return fmt.Errorf("aave.plan.steps[%d]: repay_usd and buy_usd must be non-negative numbers", i)
+		}
+		if st.RepayUSD+st.BuyUSD > st.Sell*st.PriceUSD*aavePlanSpendTolerance {
+			return fmt.Errorf("aave.plan.steps[%d]: repay_usd + buy_usd exceeds what selling %g at %g brings in", i, st.Sell, st.PriceUSD)
+		}
+		if p.DefendPriceUSD > 0 && st.PriceUSD <= p.DefendPriceUSD {
+			return fmt.Errorf("aave.plan.steps[%d].price_usd must be above defend_price_usd", i)
+		}
+	}
+	sort.SliceStable(p.Steps, func(i, j int) bool { return p.Steps[i].PriceUSD < p.Steps[j].PriceUSD })
+	for i := 1; i < len(p.Steps); i++ {
+		if p.Steps[i].PriceUSD == p.Steps[i-1].PriceUSD {
+			return fmt.Errorf("aave.plan.steps: two steps share the price %g", p.Steps[i].PriceUSD)
+		}
+	}
+	if len(p.Notes) > aavePlanMaxNotes {
+		return fmt.Errorf("aave.plan.notes has more than %d entries", aavePlanMaxNotes)
+	}
+	notes := p.Notes[:0]
+	for _, n := range p.Notes {
+		if n = strings.TrimSpace(n); n != "" {
+			notes = append(notes, n)
+		}
+	}
+	p.Notes = notes
+	return nil
 }
 
 type AaveAccountConfig struct {
@@ -85,6 +184,11 @@ func (c *AaveConfig) normalize() error {
 		seen[key] = true
 		if a.Label == "" {
 			a.Label = aaveShortAddress(a.Address)
+		}
+	}
+	if c.Plan != nil {
+		if err := c.Plan.normalize(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -148,6 +252,8 @@ type AaveAccountStatus struct {
 type AaveStatus struct {
 	Chain    string              `json:"chain"`
 	Accounts []AaveAccountStatus `json:"accounts"`
+	// Plan is the configured ladder, passed through as written.
+	Plan *AavePlan `json:"plan,omitempty"`
 }
 
 // --- cache ---
@@ -206,7 +312,7 @@ func fetchAaveStatus(ctx context.Context, client *http.Client, cfg *AaveConfig, 
 			delete(c.errs, key)
 		}
 	}
-	out := &AaveStatus{Chain: cfg.Chain, Accounts: make([]AaveAccountStatus, 0, len(cfg.Accounts))}
+	out := &AaveStatus{Chain: cfg.Chain, Accounts: make([]AaveAccountStatus, 0, len(cfg.Accounts)), Plan: cfg.Plan}
 	for _, a := range cfg.Accounts {
 		key := strings.ToLower(a.Address)
 		r, ok := c.accounts[key]

@@ -288,3 +288,26 @@ targets:
 #      address: "0x0000000000000000000000000000000000000001"
 #    - label: sub
 #      address: "0x0000000000000000000000000000000000000002"
+#  # Optional written-down ladder, shown under the positions. Display only —
+#  # nothing in the dashboard trades on it. Like the addresses, keep the real
+#  # figures in the host's config.yaml only. Each step: at price_usd sell
+#  # `sell` units of the asset, repay repay_usd of debt and move buy_usd into
+#  # other assets (repay_usd + buy_usd cannot exceed sell × price_usd). Flip
+#  # `done: true` by hand once a step is executed; the "after" columns replay
+#  # the open steps on top of the live position.
+#  plan:
+#    asset: cbBTC
+#    defend_price_usd: 40000   # at or below: repay instead of waiting
+#    defend_hf: 1.4            # health factor to restore there
+#    steps:
+#      - price_usd: 60000
+#        sell: 0.1
+#        repay_usd: 6000
+#        buy_usd: 0
+#      - price_usd: 80000
+#        sell: 0.1
+#        repay_usd: 4000
+#        buy_usd: 4000
+#        note: "stocks from here"
+#    notes:
+#      - "Sell pro rata across the accounts."
